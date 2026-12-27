@@ -532,6 +532,20 @@ bool CDSPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
   m_PlayerOptions = options;
   m_canTempo = true;
 
+  // A track number means something only for the file it was chosen on. The streams manager
+  // keeps the choice in the current video settings and nothing else ever clears it, so without
+  // this the next file opens on the same number, whatever track that happens to be there.
+  //
+  // Not when a disc is only moving on to its next programme: that is still the same disc, and
+  // the viewer's choice on it stands.
+  if (!m_keepDiscOpen)
+  {
+    CVideoSettings& current = CMediaSettings::GetInstance().GetCurrentVideoSettings();
+    current.m_AudioStream = -1;
+    current.m_SubtitleStream = -1;
+    current.m_SubtitleExtTrackName.clear();
+  }
+
   if (KODI::VIDEO::IsVideoDb(file))
   {
     fileItem.SetPath(file.GetVideoInfoTag()->m_strFileNameAndPath);
