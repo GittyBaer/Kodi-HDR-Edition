@@ -120,7 +120,6 @@ endif()
 if(CMAKE_TOOLCHAIN_FILE)
   list(APPEND BUILD_ARGS -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE})
   message(STATUS "Toolchain specified")
-  message(STATUS ${BUILD_ARGS})
 endif()
 
 # used for addons where need special folders to store there content (if
@@ -188,6 +187,9 @@ if(NOT WIN32)
   endif()
 endif()
 
+# show the final build args
+message(DEBUG "Addon build args:\n${BUILD_ARGS}")
+
 ### prepare the build environment for the binary addons
 # copy the PrepareEnv.cmake script to the depends path so that we can include it
 file(COPY ${CORE_SOURCE_DIR}/cmake/scripts/common/PrepareEnv.cmake DESTINATION ${APP_LIB_DIR})
@@ -197,6 +199,22 @@ list(APPEND CMAKE_MODULE_PATH ${APP_LIB_DIR})
 
 # include PrepareEnv.cmake which contains the logic to install the addon header bindings etc
 include(PrepareEnv)
+
+if(MSVC AND CMAKE_GENERATOR STREQUAL "Ninja")
+  list(APPEND CMAKE_MODULE_PATH ${CORE_SOURCE_DIR}/cmake/modules/buildtools)
+  set(optional_buildtools CCache>=4.13.3)
+  core_optional_dep(${optional_buildtools})
+
+  # External projects have their own CMake caches, including when ccache is turned off.
+  set(ADDON_CCACHE_ARGS "-DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}"
+                        "-DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}")
+  if(CCACHE_FOUND)
+    list(APPEND ADDON_CCACHE_ARGS -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DCMAKE_CXX_SCAN_FOR_MODULES=OFF)
+  else()
+    list(APPEND ADDON_CCACHE_ARGS -UCMAKE_DISABLE_PRECOMPILE_HEADERS -UCMAKE_CXX_SCAN_FOR_MODULES)
+  endif()
+  list(APPEND BUILD_ARGS ${ADDON_CCACHE_ARGS})
+endif()
 
 ### add the depends subdirectory for any general dependencies
 message(STATUS "\n-- ---- Preparing general dependencies ----")
@@ -451,12 +469,7 @@ foreach(addon ${addons})
           set(${id}_DEPENDS_DIR ${SOURCE_DIR}/depends)
 
           if(EXISTS ${${id}_DEPENDS_DIR})
-            include(${CORE_SOURCE_DIR}/cmake/scripts/common/HandleDepends.cmake)
-            add_addon_depends(${id} ${${id}_DEPENDS_DIR})
-            if(${id}_DEPS AND NOT "${${id}_DEPS}" STREQUAL "")
-              message(STATUS "${id} DEPENDENCIES: ${${id}_DEPS}")
-              add_dependencies(${id} ${${id}_DEPS})
-            endif()
+            list(APPEND addons_with_depends ${id})
           endif()
 
           if(CROSS_AUTOCONF AND AUTOCONF_FILES)
@@ -486,12 +499,27 @@ foreach(addon ${addons})
         endif()
       else()
         # add a dummy target for addons that are unsupported on this platform
-        add_custom_target(${id} COMMAND ${CMAKE_COMMAND} -E echo "IGNORED ${id} - not supported on ${CORE_SYSTEM_NAME}\n")
+        add_custom_target(${id} COMMAND ${CMAKE_COMMAND} -E echo "IGNORED ${id} - not supported on ${CORE_SYSTEM_NAME}")
       endif()
     endif()
   endif()
 endforeach()
 message(STATUS "")
+
+if(WIN32 AND ADDON_DEPENDS_CACHE AND addons_with_depends)
+  include(${CORE_SOURCE_DIR}/cmake/scripts/windows/AddonDependsCache.cmake)
+endif()
+
+if(addons_with_depends AND NOT addon_depends_restored)
+  include(${CORE_SOURCE_DIR}/cmake/scripts/common/HandleDepends.cmake)
+  foreach(id IN LISTS addons_with_depends)
+    add_addon_depends(${id} ${${id}_DEPENDS_DIR})
+    if(${id}_DEPS AND NOT "${${id}_DEPS}" STREQUAL "")
+      message(STATUS "${id} DEPENDENCIES: ${${id}_DEPS}")
+      add_dependencies(${id} ${${id}_DEPS})
+    endif()
+  endforeach()
+endif()
 
 if(NEED_SUDO)
   add_custom_target(sudo-install

@@ -11,7 +11,6 @@
 #include "FileItem.h"
 #include "GUIUserMessages.h"
 #include "ServiceBroker.h"
-#include "StringUtils.h"
 #include "URIUtils.h"
 #include "URL.h"
 #include "Util.h"
@@ -24,22 +23,21 @@
 #include "music/MusicFileItemClassify.h"
 #include "music/tags/MusicInfoTag.h"
 #include "network/upnp/UPnP.h"
-#include "utils/ComponentContainer.h"
 #include "utils/Variant.h"
 #include "video/Bookmark.h"
 #include "video/VideoDatabase.h"
 #include "video/VideoFileItemClassify.h"
 
-#include <chrono>
-
 using namespace KODI;
 using namespace KODI::VIDEO;
-using namespace std::chrono_literals;
 
-void CSaveFileState::DoWork(CFileItem& item,
-                            CBookmark& bookmark,
-                            bool updatePlayCount)
+std::string CSaveFileState::ProgressTrackingFileOf(const CFileItem& item)
 {
+  // A disc in a drive is known by its label and serial, which playback reads its state back by
+  if (item.HasVideoInfoTag() &&
+      item.GetVideoInfoTag()->m_strFileNameAndPath.starts_with("removable://"))
+    return item.GetVideoInfoTag()->m_strFileNameAndPath;
+
   std::string progressTrackingFile = item.GetPath();
   if (CUtil::UseDynPathForAddOrUpdate(item))
   {
@@ -59,7 +57,12 @@ void CSaveFileState::DoWork(CFileItem& item,
         URIUtils::IsBlurayPath(item.GetPath()))
       progressTrackingFile = original;
   }
+  return progressTrackingFile;
+}
 
+void CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePlayCount)
+{
+  const std::string progressTrackingFile{ProgressTrackingFileOf(item)};
   if (!progressTrackingFile.empty())
   {
 #ifdef HAS_UPNP
@@ -111,7 +114,33 @@ void CSaveFileState::DoWork(CFileItem& item,
           }
         }
 
+        // See if idFile of library item needs updating
+        const CVideoInfoTag* tag{item.HasVideoInfoTag() ? item.GetVideoInfoTag() : nullptr};
+
+        const bool updateNeeded{
+            [&item, &tag]
+            {
+              if (!tag || tag->m_iFileId < 0)
+                return false; // No tag or file to update
+              if (tag->m_iDbId < 0 && item.GetVideoContentType() != VideoDbContentType::UNKNOWN)
+                return false; // No video db item to update
+              if (URIUtils::IsBlurayPath(item.GetDynPath()) &&
+                  !URIUtils::IsStack(tag->m_strFileNameAndPath) &&
+                  tag->m_strFileNameAndPath != item.GetDynPath())
+                return true; // Bluray path to update
+              if (item.GetProperty("new_playlist_path").asBoolean(false))
+                return true; // Bluray playlist chosen by the user, or main title of a disc
+              if (item.GetProperty("new_stack_path").asBoolean(false))
+                return true; // Stack path to update
+              return false;
+            }()};
+
+        // A disc's play count stays on the drive's file, which SetPlayCount writes, not on its id
+        const bool discInDrive{progressTrackingFile.starts_with("removable://")};
+
         bool updateListing = false;
+        // Whether a resume point was written, so that the item can move to the file below
+        bool resumePointWritten{true};
         // No resume & watched status for livetv
         if (!item.IsLiveTV())
         {
@@ -125,7 +154,9 @@ void CSaveFileState::DoWork(CFileItem& item,
 
               // consider this item as played
               videodatabase.BeginTransaction();
-              const CDateTime newLastPlayed = videodatabase.IncrementPlayCount(item);
+              const CDateTime newLastPlayed =
+                  discInDrive ? videodatabase.IncrementPlayCount(CFileItem{item.GetPath(), false})
+                              : videodatabase.IncrementPlayCount(item);
               if (newLastPlayed.IsValid())
                 videodatabase.CommitTransaction();
               else
@@ -153,7 +184,9 @@ void CSaveFileState::DoWork(CFileItem& item,
           else
           {
             videodatabase.BeginTransaction();
-            const CDateTime newLastPlayed = videodatabase.UpdateLastPlayed(item);
+            const CDateTime newLastPlayed =
+                discInDrive ? videodatabase.UpdateLastPlayed(CFileItem{item.GetPath(), false})
+                            : videodatabase.UpdateLastPlayed(item);
             if (newLastPlayed.IsValid())
               videodatabase.CommitTransaction();
             else
@@ -163,7 +196,9 @@ void CSaveFileState::DoWork(CFileItem& item,
               item.GetVideoInfoTag()->m_lastPlayed = newLastPlayed;
           }
 
-          if (!item.HasVideoInfoTag() ||
+          // The item's resume point is that of the file it was played from. A file it moves to
+          // below has none of its own yet, and the old file may be deleted with its resume point.
+          if (!item.HasVideoInfoTag() || updateNeeded ||
               item.GetVideoInfoTag()->GetResumePoint().timeInSeconds != bookmark.timeInSeconds)
           {
             videodatabase.BeginTransaction();
@@ -171,8 +206,11 @@ void CSaveFileState::DoWork(CFileItem& item,
             if (bookmark.timeInSeconds <= 0.0)
               success = videodatabase.ClearBookMarksOfFile(progressTrackingFile, CBookmark::RESUME);
             else
+            {
               success = videodatabase.AddBookMarkToFile(progressTrackingFile, bookmark,
                                                         CBookmark::RESUME);
+              resumePointWritten = success;
+            }
             if (success)
               videodatabase.CommitTransaction();
             else
@@ -203,7 +241,10 @@ void CSaveFileState::DoWork(CFileItem& item,
 
           // Check whether the item's db streamdetails need updating
           if (!videodatabase.GetStreamDetails(dbItem) ||
-              dbItem.GetVideoInfoTag()->m_streamDetails != item.GetVideoInfoTag()->m_streamDetails)
+              (dbItem.GetVideoInfoTag()->m_streamDetails !=
+                   item.GetVideoInfoTag()->m_streamDetails &&
+               dbItem.GetVideoInfoTag()->m_streamDetails.ShouldUpdateWithNewDetails(
+                   item.GetVideoInfoTag()->m_streamDetails)))
           {
             videodatabase.BeginTransaction();
 
@@ -220,33 +261,23 @@ void CSaveFileState::DoWork(CFileItem& item,
           }
         }
 
-        // See if idFile of library item needs updating
-        const CVideoInfoTag* tag{item.HasVideoInfoTag() ? item.GetVideoInfoTag() : nullptr};
-
-        const bool updateNeeded{
-            [&item, &tag]
-            {
-              if (!tag || tag->m_iFileId < 0)
-                return false; // No tag or file to update
-              if (tag->m_iDbId < 0 && item.GetVideoContentType() != VideoDbContentType::UNKNOWN)
-                return false; // No video db item to update
-              if (URIUtils::IsBlurayPath(item.GetDynPath()) &&
-                  !URIUtils::IsStack(tag->m_strFileNameAndPath) &&
-                  tag->m_strFileNameAndPath != item.GetDynPath())
-                return true; // Bluray path to update
-              if (item.GetProperty("new_stack_path").asBoolean(false))
-                return true; // Stack path to update
-              return false;
-            }()};
-
-        if (updateNeeded)
+        int replacedFileId{-1};
+        if (updateNeeded && !resumePointWritten)
+        {
+          // Moving could delete the old file, and with it the only resume point left
+          CLog::LogF(LOGWARNING,
+                     "{} {} stays on file {}, as its resume point could not be saved to {}",
+                     tag->m_type, tag->m_iDbId, tag->m_iFileId, redactPath);
+        }
+        else if (updateNeeded)
         {
           videodatabase.BeginTransaction();
           // tag->m_iFileId contains the idFile originally played and may be different to the idFile
           // in the movie table entry if it's a non-default video version
+          const int oldFileId{tag->m_iFileId};
           const int newFileId{videodatabase.SetFileForMedia(
               progressTrackingFile, item.GetVideoContentType(), tag->m_iDbId,
-              CVideoDatabase::FileRecord{.m_idFile = tag->m_iFileId,
+              CVideoDatabase::FileRecord{.m_idFile = oldFileId,
                                          .m_playCount = tag->GetPlayCount(),
                                          .m_lastPlayed = tag->m_lastPlayed,
                                          .m_dateAdded = tag->m_dateAdded})};
@@ -254,6 +285,13 @@ void CSaveFileState::DoWork(CFileItem& item,
           {
             videodatabase.CommitTransaction();
             item.GetVideoInfoTag()->m_iFileId = newFileId;
+            if (newFileId != oldFileId)
+            {
+              CLog::LogF(LOGDEBUG, "{} {} now uses file {} ({}) instead of file {}", tag->m_type,
+                         tag->m_iDbId, newFileId, redactPath, oldFileId);
+              replacedFileId = oldFileId;
+              updateListing = true;
+            }
           }
           else
             videodatabase.RollbackTransaction();
@@ -265,10 +303,27 @@ void CSaveFileState::DoWork(CFileItem& item,
           CFileItemPtr msgItem(new CFileItem(item));
           if (item.HasProperty("original_listitem_url"))
             msgItem->SetPath(item.GetProperty("original_listitem_url").asString());
+          if (replacedFileId > 0)
+            msgItem->SetProperty("replaced_file_id", replacedFileId);
 
-          CGUIMessage message(GUI_MSG_NOTIFY_ALL, CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(), 0, GUI_MSG_UPDATE_ITEM, 0, msgItem);
+          int64_t updateFlags = 0;
+          if (item.IsStrm() && !item.IsPlugin() && item.GetDynPath() != item.GetPath())
+          {
+            // Prevent replacing the library title with the remote resource name.
+            updateFlags |= GUI_MSG_FLAG_KEEP_CURRENT_LABELS;
+          }
+          CGUIMessage message(GUI_MSG_NOTIFY_ALL,
+                              CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(), 0,
+                              GUI_MSG_UPDATE_ITEM, updateFlags, msgItem);
           CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(message);
+
+          // Widgets reload on the announcement, which must follow the file change
+          if (replacedFileId > 0)
+            CVideoDatabase::AnnounceUpdate(tag->m_type, tag->m_iDbId);
         }
+
+        CLog::LogF(LOGDEBUG, "Finished saving file state for video item {} (listing update {})",
+                   redactPath, updateListing ? "sent" : "not needed");
 
         videodatabase.Close();
       }

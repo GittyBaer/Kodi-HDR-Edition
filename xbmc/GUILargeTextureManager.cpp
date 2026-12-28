@@ -13,6 +13,7 @@
 #include "commons/ilog.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/Texture.h"
+#include "imagefiles/ImageFileURL.h"
 #include "jobs/JobManager.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
@@ -21,29 +22,85 @@
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <exception>
+#include <memory>
 #include <mutex>
+#include <utility>
+
+namespace
+{
+constexpr unsigned int HIDDEN_SIZE = 8;
+
+void NormalizeRequest(unsigned int& width,
+                      unsigned int& height,
+                      CAspectRatio::AspectRatio& aspectRatio)
+{
+  if (aspectRatio == CAspectRatio::CENTER)
+    return;
+
+  // decodes keep image's shape so any can stand in for another, and cover never upscales
+  if (aspectRatio == CAspectRatio::STRETCH)
+    aspectRatio = CAspectRatio::SCALE;
+
+  if (std::max(width, height) < HIDDEN_SIZE)
+  {
+    aspectRatio = CAspectRatio::KEEP;
+    width = height = 0;
+  }
+}
+
+// a loaded decode stands in only at the size this request decodes to, GPU scaling can alias
+bool MatchesRequest(const CTextureArray& texture,
+                    unsigned int width,
+                    unsigned int height,
+                    CAspectRatio::AspectRatio aspectRatio)
+{
+  if (!texture.size() || !width || !height || texture.m_width <= 0 || texture.m_height <= 0)
+    return false;
+
+  const float aspect = static_cast<float>(texture.m_width) / texture.m_height;
+  float needWidth = aspectRatio == CAspectRatio::SCALE
+                        ? std::max(static_cast<float>(width), height * aspect)
+                        : std::min(static_cast<float>(width), height * aspect);
+  needWidth = std::min(needWidth, static_cast<float>(texture.m_textures[0]->GetOriginalWidth()));
+  return texture.m_width + 1 >= needWidth && texture.m_width <= needWidth + 1;
+}
+} // namespace
 
 CImageLoader::CImageLoader(const std::string& path,
                            unsigned int targetWidth,
                            unsigned int targetHeight,
                            CAspectRatio::AspectRatio aspectRatio,
-                           const bool useCache)
+                           const bool useCache,
+                           std::shared_ptr<const std::atomic<bool>> videoWanted)
   : m_path(path),
     m_texture(nullptr),
     m_targetWidth(targetWidth),
     m_targetHeight(targetHeight),
-    m_aspectRatio(aspectRatio)
+    m_aspectRatio(aspectRatio),
+    m_videoWanted(std::move(videoWanted))
 {
   m_use_cache = useCache;
+
+  if (m_aspectRatio != CAspectRatio::CENTER && m_targetWidth == 0 && m_targetHeight == 0)
+  {
+    const CGraphicContext& gfxContext = CServiceBroker::GetWinSystem()->GetGfxContext();
+    m_targetWidth = static_cast<unsigned int>(gfxContext.GetWidth());
+    m_targetHeight = static_cast<unsigned int>(gfxContext.GetHeight());
+  }
 }
 
 CImageLoader::~CImageLoader() = default;
 
 bool CImageLoader::DoWork()
 {
+  if (m_videoWanted && !*m_videoWanted)
+    return false;
+
   bool needsChecking = false;
   std::string loadPath;
 
@@ -51,7 +108,11 @@ bool CImageLoader::DoWork()
   if (texturePath.empty())
     return false;
 
-  if (m_use_cache)
+  // Reading a video thumbnail decodes and caches it anyway, so it always goes through the cache
+  const bool isVideo = IMAGE_FILES::CImageFileURL(texturePath).GetSpecialType() == "video";
+  const bool useCache = m_use_cache || isVideo;
+
+  if (useCache)
     loadPath = CServiceBroker::GetTextureCache()->CheckCachedImage(texturePath, needsChecking);
   else
     loadPath = texturePath;
@@ -83,8 +144,14 @@ bool CImageLoader::DoWork()
     CLog::Log(LOGERROR, "{} - Direct texture file loading failed for {}", __FUNCTION__, loadPath);
   }
 
-  if (!m_use_cache)
+  if (!useCache)
     return false; // We're done
+
+  if (isVideo && !m_videoWanted)
+  {
+    m_needsVideoDecode = true;
+    return false;
+  }
 
   // not in our texture cache or it failed to load from it, so try and load directly and then cache the result
   CServiceBroker::GetTextureCache()->CacheImage(texturePath, &m_texture, nullptr, m_targetWidth,
@@ -188,6 +255,8 @@ bool CGUILargeTextureManager::GetImage(const std::string& path,
                                        bool firstRequest,
                                        const bool useCache)
 {
+  NormalizeRequest(width, height, aspectRatio);
+
   std::unique_lock lock(m_listSection);
   for (listIterator it = m_allocated.begin(); it != m_allocated.end(); ++it)
   {
@@ -202,9 +271,62 @@ bool CGUILargeTextureManager::GetImage(const std::string& path,
     }
   }
 
-  if (firstRequest)
-    QueueImage(path, width, height, aspectRatio, useCache);
+  if (!firstRequest)
+    return true;
 
+  const bool queued = std::any_of(m_queued.begin(), m_queued.end(),
+                                  [&](const auto& job)
+                                  {
+                                    const CLargeTexture* image = job.second;
+                                    return image->GetPath() == path &&
+                                           image->GetTargetWidth() == width &&
+                                           image->GetTargetHeight() == height &&
+                                           image->GetAspectRatio() == aspectRatio;
+                                  });
+  if (!queued && aspectRatio != CAspectRatio::CENTER)
+  {
+    const CLargeTexture* best = nullptr;
+    for (const CLargeTexture* image : m_allocated)
+    {
+      if (image->GetPath() == path && image->GetAspectRatio() != CAspectRatio::CENTER &&
+          MatchesRequest(image->GetTexture(), width, height, aspectRatio) &&
+          (!best || image->GetTexture().m_width < best->GetTexture().m_width))
+        best = image;
+    }
+    if (best)
+    {
+      auto* image = new CLargeTexture(path, width, height, aspectRatio);
+      image->ShareTexture(best->GetTexture());
+      m_allocated.push_back(image);
+      texture = image->GetTexture();
+      return true;
+    }
+  }
+
+  QueueImage(path, width, height, aspectRatio, useCache);
+  return true;
+}
+
+bool CGUILargeTextureManager::GetInterimImage(const std::string& path,
+                                              CAspectRatio::AspectRatio aspectRatio,
+                                              CTextureArray& texture)
+{
+  if (aspectRatio == CAspectRatio::CENTER)
+    return false;
+
+  std::unique_lock lock(m_listSection);
+  const CLargeTexture* best = nullptr;
+  for (const CLargeTexture* image : m_allocated)
+  {
+    if (image->GetPath() == path && image->GetAspectRatio() != CAspectRatio::CENTER &&
+        image->GetTexture().size() &&
+        (!best || image->GetTexture().m_width > best->GetTexture().m_width))
+      best = image;
+  }
+  if (!best)
+    return false;
+
+  texture = best->GetTexture();
   return true;
 }
 
@@ -214,6 +336,8 @@ void CGUILargeTextureManager::ReleaseImage(const std::string& path,
                                            CAspectRatio::AspectRatio aspectRatio,
                                            bool immediately)
 {
+  NormalizeRequest(width, height, aspectRatio);
+
   std::unique_lock lock(m_listSection);
   for (listIterator it = m_allocated.begin(); it != m_allocated.end(); ++it)
   {
@@ -234,8 +358,12 @@ void CGUILargeTextureManager::ReleaseImage(const std::string& path,
         image->GetTargetHeight() == height && image->GetAspectRatio() == aspectRatio &&
         image->DecrRef(true))
     {
-      // cancel this job
-      CServiceBroker::GetJobManager()->CancelJob(id);
+      // cancel this job, but a video decode has to be seen to end: it can't be stopped once it has
+      // started, and the next one waits for it
+      if (id != 0 && id == m_videoDecodeJob)
+        *m_videoWanted = false;
+      else
+        CServiceBroker::GetJobManager()->CancelJob(id);
       m_queued.erase(it);
       return;
     }
@@ -271,15 +399,45 @@ void CGUILargeTextureManager::QueueImage(const std::string& path,
   m_queued.emplace_back(jobID, image);
 }
 
+void CGUILargeTextureManager::StartVideoDecode()
+{
+  if (m_videoDecodeJob != 0)
+    return;
+
+  const auto it = std::ranges::find_if(m_queued, [](const auto& job) { return job.first == 0; });
+  if (it == m_queued.end())
+    return;
+
+  const CLargeTexture* image = it->second;
+  m_videoWanted = std::make_shared<std::atomic<bool>>(true);
+  m_videoDecodeJob = CServiceBroker::GetJobManager()->AddJob(
+      new CImageLoader(image->GetPath(), image->GetTargetWidth(), image->GetTargetHeight(),
+                       image->GetAspectRatio(), true, m_videoWanted),
+      this, CJob::PRIORITY_NORMAL);
+  it->first = m_videoDecodeJob;
+}
+
 void CGUILargeTextureManager::OnJobComplete(unsigned int jobID, bool success, CJob *job)
 {
-  // see if we still have this job id
   std::unique_lock lock(m_listSection);
+  if (jobID == m_videoDecodeJob)
+  {
+    m_videoDecodeJob = 0;
+    StartVideoDecode();
+  }
+
+  // see if we still have this job id
   for (queueIterator it = m_queued.begin(); it != m_queued.end(); ++it)
   {
     if (it->first == jobID)
     { // found our job
       CImageLoader *loader = static_cast<CImageLoader*>(job);
+      if (loader->NeedsVideoDecode())
+      {
+        it->first = 0;
+        StartVideoDecode();
+        return;
+      }
       CLargeTexture *image = it->second;
       image->SetTexture(std::move(loader->m_texture));
       loader->m_texture = NULL; // we want to keep the texture, and jobs are auto-deleted.
