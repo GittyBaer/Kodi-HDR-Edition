@@ -98,7 +98,7 @@ CDSStreamDetailSubfilter::CDSStreamDetailSubfilter(SubtitleType type)
 }
 
 CDSStreamDetailSubtitleExternal::CDSStreamDetailSubtitleExternal()
-  : CDSStreamDetailSubtitle(EXTERNAL), path(""), substream(NULL)
+  : CDSStreamDetailSubtitle(SubtitleType::EXTERNAL), path(""), substream(NULL)
 {
 }
 
