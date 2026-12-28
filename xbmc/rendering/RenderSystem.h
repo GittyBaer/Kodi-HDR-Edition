@@ -101,7 +101,7 @@ public:
 
   virtual void ShowSplash(const std::string& message);
 #if HAS_DS_PLAYER
-  virtual void SetWindowedForMadvr() = 0;
+  virtual void SetWindowedForMadvr() {}
 #endif
 
   /*!
