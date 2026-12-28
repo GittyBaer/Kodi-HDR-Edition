@@ -1064,7 +1064,7 @@ void CStreamsManager::GetSubtitleInfo(int iStream, SubtitleStreamInfo& strStream
     SubtitleManager->GetSubtitleName(iStream, strStreamName.name, strStreamLang);
     // The ISO language is needed by the GUI to resolve a readable language, otherwise
     // every subtitle ends up labelled "Unknown"
-    strStreamName.language = strStreamLang;
+    strStreamName.language = KODI::UTILS::CLanguageTag::Parse(strStreamLang);
     return;
   }
 
@@ -1079,7 +1079,7 @@ void CStreamsManager::GetSubtitleInfo(int iStream, SubtitleStreamInfo& strStream
     if (i == iStream)
     {
       strStreamName.name = (*it)->displayname;
-      strStreamName.language = (*it)->isolang;
+      strStreamName.language = KODI::UTILS::CLanguageTag::Parse((*it)->isolang);
       
     }
   }
@@ -1880,7 +1880,7 @@ void CStreamsManager::SubInterface(SelectSubType action)
           const std::string filterName = fileName;
           const ExternalStreamInfo external = CUtil::GetExternalStreamDetailsFromFilename(
               CDSFile::SubtitleNameBase(m_currentFile), fileName + ".srt");
-          fileName = external.language;
+          fileName = external.language.AsBcp47();
 
           langName = ISOToLanguage(fileName);
           if (!langName.empty() && !fileName.empty())

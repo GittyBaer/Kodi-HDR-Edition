@@ -370,7 +370,7 @@ void CDSPlayer::LogTheSubtitleList()
     // Both, because a disc's own tracks carry only a language -- the GUI builds "English
     // (1/2)" out of that itself -- while a file carries a name and nothing else would say
     // which of several it is.
-    list += StringUtils::Format("{}:{}{}{}", i, info.language.empty() ? "??" : info.language,
+    list += StringUtils::Format("{}:{}{}{}", i, info.language.IsEmpty() ? "??" : info.language.AsBcp47(),
                                 info.name.empty() ? "" : " " + info.name,
                                 (count - i) <= files ? " <file>" : "");
   }
@@ -758,9 +758,14 @@ void CDSPlayer::GetAudioStreamInfo(int index, AudioStreamInfo& info) const
   info.bitrate = (CStreamsManager::Get()) ? CStreamsManager::Get()->GetBitsPerSample(index) : 0;
   info.codecName = (CStreamsManager::Get()) ? CStreamsManager::Get()->GetAudioCodecName(index) : "";
   if (CStreamsManager::Get()) CStreamsManager::Get()->GetAudioStreamName(index, strStreamName);
-  // language must hold an ISO 639 code, not the displayname. The GUI resolves it through
-  // g_LangCodeExpander and falls back to "Unknown" whenever the lookup fails
-  if (CStreamsManager::Get()) CStreamsManager::Get()->GetAudioStreamLanguage(index, info.language);
+  // language must be built from an ISO 639 code, not the displayname. The GUI asks the tag for
+  // its name and falls back to "Unknown" whenever it has none
+  if (CStreamsManager::Get())
+  {
+    std::string language;
+    CStreamsManager::Get()->GetAudioStreamLanguage(index, language);
+    info.language = KODI::UTILS::CLanguageTag::Parse(language);
+  }
   info.channels = (CStreamsManager::Get()) ? CStreamsManager::Get()->GetChannels(index) : 0;
   info.samplerate = (CStreamsManager::Get()) ? CStreamsManager::Get()->GetSampleRate(index) : 0;
   codecname = (CStreamsManager::Get()) ? CStreamsManager::Get()->GetAudioCodecDisplayName(index) : "";
