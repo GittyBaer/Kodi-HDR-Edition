@@ -610,6 +610,19 @@ LRESULT CALLBACK CWinEventsWin32::WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, L
         else
         {
           DX::Windowing()->UpdateResolutions();
+
+          // As Kodi does below, for as long as DSPlayer is not the one playing: the display may
+          // have been changed externally, e.g. by a Remote Desktop session connecting.
+          if ((DX::Windowing()->GetOSHDRStatus() == HDR_STATUS::HDR_ON) !=
+              DX::Windowing()->IsHDROutput())
+            DX::DeviceResources::Get()->ApplyDisplaySettings();
+
+          const CGraphicContext& gfxContext = DX::Windowing()->GetGfxContext();
+          const RESOLUTION_INFO& desktop =
+              CDisplaySettings::GetInstance().GetResolutionInfo(RES_DESKTOP);
+          if (gfxContext.IsFullScreenRoot() && (gfxContext.GetWidth() != desktop.iWidth ||
+                                                gfxContext.GetHeight() != desktop.iHeight))
+            CServiceBroker::GetAppMessenger()->PostMsg(TMSG_SETVIDEORESOLUTION, RES_DESKTOP, 1);
         }
       }
       return(0);
