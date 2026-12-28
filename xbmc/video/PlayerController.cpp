@@ -279,7 +279,9 @@ bool CPlayerController::OnAction(const CAction &action)
         if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
                 CSettings::SETTING_DSPLAYER_VIDEOAUDIOEX))
         {
-          CGUIDialogAudioSettings::ShowAudioSelector();
+          // CGUIDialogAudioSettings::ShowAudioSelector() has had an empty body for years, so the
+          // key did nothing with this setting on, which is its default. Kodi has a selector now.
+          VIDEO::GUILIB::OpenDialogSelectAudioStream();
           return true;
         }
 #endif
